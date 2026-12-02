@@ -12,7 +12,6 @@ from qwen_vl_utils.vision_process import smart_resize as qwen_smart_resize
 from safetensors.torch import load_file
 from transformers import BatchFeature
 
-from wall_x.trainer.trainer_utils import load_wallx_processors_from_cfg
 
 from wall_x._vendor.x2robot_utils.text_templates import (
     preprocesser_call,
@@ -174,6 +173,29 @@ class WallxModelWrapper:
         self.action_symbol = "<|action|>"
 
         self.cam_names = self.config.cam_names
+        self.cb = None
+        if self.cerebellum_enabled:
+            from wall_x.inference.cerebellum.assets import load_assets
+            from wall_x.inference.cerebellum.serving import CerebellumServing
+            effective = self.config.train_config["data"].get("dataset_config_effective")
+            if not effective:
+                raise ValueError("Cerebellum requires the saved effective processor configuration")
+            self.cb_dataset, self.cb_manifest = load_assets(self.config.checkpoint_path, effective)
+            identities = {
+                ("desktop", "x2_normal"): "FX001_DESKTOP",
+                ("desktop", "ex_normal"): "DESKTOP",
+                ("turtle", "x2_normal"): "CX001",
+                ("ex001", "x2_normal"): "EX001",
+                ("ex001", "ex_normal"): "EX001",
+            }
+            self.config.embodiment_type = identities.get((self.config.robot_type, self.norm_key.split("/")[0]))
+
+            self.cb = CerebellumServing(self.model, self.cb_dataset, self.cb_manifest,
+                                       nfe=self.config.num_inference_timesteps,
+                                       H=self.config.action_horizon)
+            from wall_x.inference.cerebellum import control_context
+            self._cb_control_context = control_context.from_env(
+                self.config.embodiment_type, self.config.robot_id)
 
     def _resolve_norm_key(self):
         # ``norm_key`` stays the bare dataset_type (used e.g. for the embodied
@@ -246,14 +268,28 @@ class WallxModelWrapper:
         # Use the same typed model config and the checkpoint normalizer as
         # training. In particular, delta action tokenizers must not silently
         # fall back to the repository-wide default statistics.
-        processors_dict = load_wallx_processors_from_cfg(
-            self.config.cfg,
-            normalizer=self.normalizer_action,
-            device=device,
-        )
-        self.processor = processors_dict["processor"]
-        self.action_mapper = processors_dict["action_mapper"]
-        self.tokenizer_mixin = processors_dict.get("tokenizer_mixin")
+        cb_config = getattr(self.config.model_config.vla_config, "cerebellum", None)
+        self.cerebellum_enabled = isinstance(cb_config, dict) and cb_config.get("enabled", False)
+        if self.cerebellum_enabled:
+            from transformers import AutoProcessor
+            self.processor = AutoProcessor.from_pretrained(
+                self.config.cfg.model.processor_path, use_fast=True, local_files_only=True)
+            self.action_mapper = self.tokenizer_mixin = None
+            vocab = self.processor.tokenizer.get_vocab()
+            for token in ("<|action|>", "<|propri|>"):
+                if token not in vocab:
+                    raise ValueError(f"Checkpoint tokenizer is missing {token}")
+        else:
+            from wall_x.trainer.trainer_utils import load_wallx_processors_from_cfg
+
+            processors_dict = load_wallx_processors_from_cfg(
+                self.config.cfg,
+                normalizer=self.normalizer_action,
+                device=device,
+            )
+            self.processor = processors_dict["processor"]
+            self.action_mapper = processors_dict["action_mapper"]
+            self.tokenizer_mixin = processors_dict.get("tokenizer_mixin")
         if self.config.train_config.get("model_type") == "qwen3_5":
             processor_name = type(self.processor).__name__
             if processor_name != "Qwen3VLProcessor":
@@ -263,13 +299,19 @@ class WallxModelWrapper:
                 )
 
     def _load_model(self):
-        from wall_x.trainer.adapters import ADAPTER_REGISTRY, format_adapter_error
-
         model_type = self.config.train_config["model_type"]
-        adapter_cls = ADAPTER_REGISTRY.get(model_type)
-        if adapter_cls is None:
-            raise ValueError(format_adapter_error(model_type))
-        ModelClass = adapter_cls.model_class()
+        if model_type == "qwen3_5":
+            from wall_x.model.qact.qwen3_5.modeling_qwen3_5_act import (
+                Qwen3_5_VLAForConditionalGeneration as ModelClass,
+            )
+            adapter_cls = None
+        else:
+            from wall_x.trainer.adapters import ADAPTER_REGISTRY, format_adapter_error
+
+            adapter_cls = ADAPTER_REGISTRY.get(model_type)
+            if adapter_cls is None:
+                raise ValueError(format_adapter_error(model_type))
+            ModelClass = adapter_cls.model_class()
         self.ModelClass = ModelClass
 
         self.logger.info(f"initializing model: {model_type}")
@@ -282,7 +324,14 @@ class WallxModelWrapper:
         # log attention implementation — variant-specific layout dispatched
         # via the adapter (qwen2_5 uses model.model._attn_implementation;
         # qwen3 / qwen3_5 use model.model.language_model.config._attn_impl).
-        adapter_cls.log_attention_implementation(self.logger, self.model)
+        if adapter_cls is not None:
+            adapter_cls.log_attention_implementation(self.logger, self.model)
+        else:
+            self.logger.info(
+                "model attention: %s; vision attention: %s",
+                self.model.model.language_model.config._attn_implementation,
+                self.model.model.visual.config._attn_implementation,
+            )
         self.model_type = model_type
 
         # Grow only: some checkpoints pad the vocabulary past len(tokenizer)
@@ -367,11 +416,21 @@ class WallxModelWrapper:
 
         msg = self.model.load_state_dict(state_dict, strict=False)
         self._verify_refiner_load(state_dict, msg)
+        cb_config = getattr(self.model.config.vla_config, "cerebellum", None)
+        if isinstance(cb_config, dict) and cb_config.get("enabled"):
+            from wall_x.inference.cerebellum.checkpoint import verify_checkpoint
+            self.checkpoint_load_report = verify_checkpoint(
+                self.model, state_dict, msg,
+                {"action": self.normalizer_action, "propri": self.normalizer_propri},
+                self.norm_dataset_key)
+            self.logger.info("Cerebellum checkpoint audit: %s", self.checkpoint_load_report)
+
         self.model.set_normalizer(
             copy.deepcopy(self.normalizer_action),
             copy.deepcopy(self.normalizer_propri),
         )
-        self.logger.info(f"load_state_dict result: {msg}")
+        if not (isinstance(cb_config, dict) and cb_config.get("enabled")):
+            self.logger.info(f"load_state_dict result: {msg}")
         self.model.eval()
         self.model.to(self.config.model_device)
         self.model.to_bfloat16_for_selected_params()
@@ -761,6 +820,9 @@ class WallxModelWrapper:
                 f"{self.role_end_symbol}\n"
             )
         assistant_message = f"{self.role_start_symbol}assistant\n"
+        if getattr(self, "cerebellum_enabled", False) and text_params.get("per_turn_think", False):
+            assistant_message += "<think>\n\n</think>\n\n"
+
         configured_horizon = int(
             text_params.get("action_chunk_size", self.config.action_horizon)
         )
@@ -1150,6 +1212,9 @@ class WallxModelWrapper:
         return image_inputs
 
     def infer_flow_action(self, observation, instruction):
+        if getattr(self, "cb", None) is not None:
+            from wall_x.inference.cerebellum.runtime import infer_cerebellum
+            return infer_cerebellum(self, observation, instruction)
         self.logger.info("generating flow action")
         self.logger.info(f"flow action instruction: {instruction}")
 
@@ -1191,6 +1256,8 @@ class WallxModelWrapper:
             num_steps: int | None, denoising steps; None uses
                 config.num_inference_timesteps
         """
+        if getattr(self, "cb", None) is not None:
+            raise NotImplementedError("Cerebellum supports synchronous flow inference only")
         self.logger.info(
             f"generating RTC flow action, delay={inference_delay}, num_steps={num_steps}"
         )
@@ -1391,6 +1458,16 @@ class WallxModelWrapper:
         if init_noises is not None and len(init_noises) != batch_size:
             raise ValueError("init_noises must have one entry per observation")
 
+        if getattr(self, "cb", None) is not None:
+            outputs = []
+            for i, (observation, instruction) in enumerate(zip(observations, instructions)):
+                if init_noises is not None:
+                    history = dict(observation.get("cerebellum") or {})
+                    history["init_noise"] = init_noises[i]
+                    observation = dict(observation, cerebellum=history)
+                outputs.append(self.infer_flow_action(observation, instruction))
+            return outputs
+
         def noise_for(indices):
             if init_noises is None:
                 return None
@@ -1479,6 +1556,8 @@ class WallxModelWrapper:
         do_sample=False,
         temperature=1.0,
     ):
+        if getattr(self, "cb", None) is not None:
+            raise NotImplementedError("Cerebellum supports synchronous flow inference only")
         self.logger.info("generating AR action")
         self.logger.info(f"AR action instruction: {instruction}")
 
@@ -1529,6 +1608,8 @@ class WallxModelWrapper:
         return model_output
 
     def infer_subtask(self, observation, instruction):
+        if getattr(self, "cb", None) is not None:
+            raise NotImplementedError("Cerebellum supports synchronous flow inference only")
         self.logger.info("generating subtask")
         self.logger.info(f"subtask instruction: {instruction}")
 
@@ -1541,6 +1622,8 @@ class WallxModelWrapper:
         return subtask
 
     def infer_vqa(self, observation, instruction):
+        if getattr(self, "cb", None) is not None:
+            raise NotImplementedError("Cerebellum supports synchronous flow inference only")
         self.logger.info("generating VQA answer")
 
         if isinstance(observation["multi_modal"], list):
@@ -1572,6 +1655,8 @@ class WallxModelWrapper:
     def infer_dllm_action(
         self, observation, instruction, use_ar_action=False, dataset_name="x2_normal"
     ):
+        if getattr(self, "cb", None) is not None:
+            raise NotImplementedError("Cerebellum supports synchronous flow inference only")
         assert self.model_type in ["qwen2_5"], "DLLM inference supports qwen2_5 only"
         prefix_text, postfix_text = self.get_text_for_dllm_action(instruction)
         model_input = self.construct_model_input(

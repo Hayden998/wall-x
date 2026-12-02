@@ -395,12 +395,18 @@ class InferConfig:
         # Save back to config for consistency
         self.train_config["qwen_vl_act_config_path"] = resolved_cfg_path
 
-        from wall_x.trainer.adapters import ADAPTER_REGISTRY, format_adapter_error
+        if model_type == "qwen3_5":
+            # Inference must not import trainer/optimizer registries.
+            from wall_x.model.qact.qwen3_5.configuration_qwen3_5 import (
+                Qwen3_5Config as ConfigClass,
+            )
+        else:
+            from wall_x.trainer.adapters import ADAPTER_REGISTRY, format_adapter_error
 
-        adapter_cls = ADAPTER_REGISTRY.get(model_type)
-        if adapter_cls is None:
-            raise ValueError(f"[LoadModelConfig] {format_adapter_error(model_type)}")
-        ConfigClass = adapter_cls.config_class()
+            adapter_cls = ADAPTER_REGISTRY.get(model_type)
+            if adapter_cls is None:
+                raise ValueError(f"[LoadModelConfig] {format_adapter_error(model_type)}")
+            ConfigClass = adapter_cls.config_class()
 
         logger.info(
             "[LoadModelConfig] Loading model config from: %s", resolved_cfg_path
@@ -413,7 +419,8 @@ class InferConfig:
         self.model_config.update_model_config(self.train_config)
 
         self.model_config._attn_implementation = "sdpa"
-        self.model_config.vision_config._attn_implementation = "flash_attention_2"
+        self.model_config.vision_config._attn_implementation = os.environ.get(
+            "WALLX_VISION_ATTN_IMPLEMENTATION", "flash_attention_2")
 
         logger.info("[LoadModelConfig] Model config loaded and updated successfully.")
 

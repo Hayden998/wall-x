@@ -128,7 +128,7 @@ def load_train_config_from_checkpoint(
     if raw.get("portable_bundle_version"):
         _resolve_config_relative_paths(raw, yml_path)
 
-    config = _build_train_config(raw, source=yml_path)
+    config = _build_train_config(raw, source=yml_path, inference=True)
     _apply_checkpoint_overlays(config, checkpoint_path)
 
     from wall_x.data._registry import _set_data_backend
@@ -195,9 +195,13 @@ def _apply_checkpoint_overlays(config: TrainConfig, checkpoint_path: str) -> Non
         return
 
     model = config.model
-    if hasattr(model, "processor_path") and all(
-        os.path.exists(os.path.join(checkpoint_path, name))
-        for name in ("preprocessor_config.json", "tokenizer_config.json")
+    if (
+        hasattr(model, "processor_path")
+        and os.path.exists(os.path.join(checkpoint_path, "tokenizer_config.json"))
+        and any(
+            os.path.exists(os.path.join(checkpoint_path, name))
+            for name in ("preprocessor_config.json", "processor_config.json")
+        )
     ):
         model.processor_path = checkpoint_path
 
@@ -209,7 +213,9 @@ def _apply_checkpoint_overlays(config: TrainConfig, checkpoint_path: str) -> Non
             model.action_tokenizer_path = checkpoint_path
 
 
-def _build_train_config(raw: dict, *, source: str, cli_args: Any = None) -> TrainConfig:
+def _build_train_config(
+    raw: dict, *, source: str, cli_args: Any = None, inference: bool = False
+) -> TrainConfig:
     """Build a validated ``TrainConfig`` from a typed-schema raw dict.
     Data backend registration is left to the public entry points."""
     _ensure_config_plugins_loaded()
@@ -234,7 +240,7 @@ def _build_train_config(raw: dict, *, source: str, cli_args: Any = None) -> Trai
             TaskConfig, raw.get("task", {}), where=f"task: section of {source}"
         ),
         model=_build_model_config(model_type, raw.get("model", {})),
-        data=_build_data_config(raw.get("data", {})),
+        data=_build_data_config(raw.get("data", {}), inference=inference),
         hyperparams=hyperparams,
         distributed=distributed,
         logging=_build_dataclass(LoggingConfig, raw.get("logging", {})),
@@ -577,12 +583,16 @@ def _build_model_config(model_type: str, raw: dict) -> ModelConfig:
     return _build_dataclass(cls, raw)
 
 
-def _build_data_config(raw: dict):
+def _build_data_config(raw: dict, *, inference: bool = False):
     """Build the registered data config for ``dataset_type``."""
     if not raw:
         return LeRobotDataConfig()
 
     dataset_type = raw.get("dataset_type", "lerobot")
+    if inference and dataset_type == "x2robot_v2":
+        from .data_config import InferenceDatasetV2Config
+
+        return _build_dataclass(InferenceDatasetV2Config, raw)
     cls = get_data_config(dataset_type)
     if cls is None:
         raise ValueError(

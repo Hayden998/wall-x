@@ -4,3 +4,4 @@ include LICENSE
 include requirements.txt
 include requirements-libero.txt
 recursive-include wall_x/model/core/ops/csrc *.cu *.cuh *.h
+include docs/cerebellum_inference.md

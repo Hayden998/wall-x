@@ -380,7 +380,10 @@ def dataset_v2_smart_resize(
 
 
 def build_dataset_v2_text_processor(data_config: InferenceDataConfig):
-    """Public builds have no Dataset V2 text processor; use generic prompts."""
+    """Build deterministic prompt mappings for saved Cerebellum processors."""
+    if (data_config.action_processor_params.get("cerebellum") or {}).get("enabled"):
+        from wall_x.inference.cerebellum.prompt import CheckpointTextPrompt
+        return CheckpointTextPrompt(data_config.text_processor_params)
     return None
 
 

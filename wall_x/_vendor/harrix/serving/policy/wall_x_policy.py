@@ -18,6 +18,25 @@ from wall_x.utils.timers import ScopeTimer
 
 logger = logging.getLogger(__name__)
 
+
+def _websocket_safe_output(model_output: Dict) -> Dict:
+    """Drop live objects and turn tensors into numpy for msgpack."""
+    safe: Dict[str, Any] = {}
+    for key, value in model_output.items():
+        if key == "robot_state_action_data":
+            continue
+        if isinstance(value, torch.Tensor):
+            safe[key] = value.detach().float().cpu().numpy()
+        elif isinstance(value, (str, int, float, bool, list, dict, type(None))):
+            safe[key] = value
+        elif isinstance(value, np.ndarray):
+            safe[key] = value
+    if "predict_action" not in safe and "predict_action" in model_output:
+        action = model_output["predict_action"]
+        if isinstance(action, torch.Tensor):
+            safe["predict_action"] = action.detach().float().cpu().numpy()
+    return safe
+
 INFER_MODE_FLOW = "flow"
 INFER_MODE_AR = "ar"
 INFER_MODE_FLOW_WITH_SUBTASK = "flow_with_subtask"
@@ -201,6 +220,8 @@ class WallXPolicy(BasePolicy):
         prev_action_chunk (already relative+6D), inference_delay, and an
         optional num_steps.
         """
+        if getattr(self.model_wrapper, "cb", None) is not None and mode != INFER_MODE_FLOW:
+            raise NotImplementedError("Cerebellum currently supports synchronous flow inference only")
         if mode == INFER_MODE_FLOW:
             return self.model_wrapper.infer_flow_action(observation, instruction)
         if mode == INFER_MODE_FLOW_RTC:
@@ -302,6 +323,23 @@ class WallXPolicy(BasePolicy):
 
         wall_clock_start = time.perf_counter()
 
+        is_cb = getattr(self.model_wrapper, "cb", None) is not None
+        if is_cb:
+            from wall_x.inference.cerebellum import gripper_zero
+            gz = gripper_zero.resolve(obs)
+            if gz is not None:
+                obs, _ = gripper_zero.correct_obs(obs, gz)
+                if (obs.get("cerebellum") or {}).get("hist_follow") is not None:
+                    history = dict(obs["cerebellum"])
+                    hf = np.asarray(history["hist_follow"], dtype=np.float64).copy()
+                    if hf.ndim != 2 or hf.shape[1] != 26:
+                        raise ValueError("hist_follow must be [L,26]")
+                    hf[:, 9] = np.maximum(hf[:, 9] - gz.left, 0.0)
+                    hf[:, 19] = np.maximum(hf[:, 19] - gz.right, 0.0)
+                    history["hist_follow"] = hf
+                    obs = dict(obs, cerebellum=history)
+            if obs.get("cb") is not None:
+                raise ValueError("Use the documented cerebellum [L,26] history request, not internal cb/RTC messages")
         rtc_kwargs = self._parse_rtc_obs(obs)
         if rtc_kwargs is not None:
             obs_state = obs.get("state", {}) or {}
@@ -348,6 +386,8 @@ class WallXPolicy(BasePolicy):
 
         with ScopeTimer("get_observation"):
             observation = self.robot_preprocessor.get_observation(state, views)
+            if getattr(self.model_wrapper, "cb", None) is not None:
+                observation["cerebellum"] = dict(obs.get("cerebellum") or {})
 
         if rtc_kwargs is not None:
             mode = INFER_MODE_FLOW_RTC
@@ -367,12 +407,20 @@ class WallXPolicy(BasePolicy):
             )
 
         if not self.serialize_actions:
-            return model_output
+            return _websocket_safe_output(model_output)
 
         serialized = self.robot_preprocessor.get_serialized_actions(
             model_output, robot_action_interpolate_multiplier=1
         )
         infer_ms = (time.perf_counter() - wall_clock_start) * 1000.0
+        if getattr(self.model_wrapper, "cb", None) is not None:
+            serialized["model_valid_rows"] = int(model_output["valid_rows"][0])
+            serialized["action_horizon"] = self.model_wrapper.config.action_horizon
+            from wall_x.serving.cerebellum_client import serialized_contract
+
+            serialized["cerebellum_protocol"] = serialized_contract(
+                self.config, serialized, int(model_output["valid_rows"][0])
+            )
         return rtc.attach_rtc_outputs(serialized, infer_ms=infer_ms)
 
     # ── Batch inference ──────────────────────────────────────────────
@@ -418,6 +466,9 @@ class WallXPolicy(BasePolicy):
         Returns:
             List of action dicts.
         """
+        if getattr(self.model_wrapper, "cb", None) is not None:
+            outputs = [self.infer(obs) for obs in obs_list]
+            return [{}] * len(outputs) if skip_serialize else outputs
         batch_size = len(obs_list)
         logger.info(f"WallXPolicy.infer_batch: processing {batch_size} observations")
 

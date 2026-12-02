@@ -186,6 +186,83 @@ def slice_by_config(vec: np.ndarray, config_block: dict[str, int]) -> np.ndarray
     return vec
 
 
+def chunk_to_training_relative(
+    action_chunk: np.ndarray,
+    state_row: np.ndarray,
+    dof_cfg: dict[str, int],
+    relative_action_frame: str = "base",
+) -> np.ndarray:
+    """Match the LeRobot loader: absolute chunk relative to the current state.
+
+    Position keys that contain ``relative`` are subtracted. Rotation keys are
+    converted to a relative 6D delta. Other keys, including the gripper, stay
+    absolute. ``action_padding`` is omitted, same as the training target.
+    """
+    if not dof_cfg or not any("relative" in key for key in dof_cfg):
+        out = np.asarray(action_chunk, dtype=np.float32)
+        return strip_padding_columns(out, dof_cfg) if dof_cfg else out
+
+    from wall_x.data.backends.lerobot.loader import (
+        _compute_delta_from_state_and_abs_rot,
+        _truncate_to_active,
+    )
+
+    action = np.asarray(
+        _truncate_to_active(np.asarray(action_chunk, dtype=np.float64), dof_cfg),
+        dtype=np.float64,
+    )
+    if action.ndim == 1:
+        action = action[np.newaxis, :]
+    state = np.asarray(
+        _truncate_to_active(
+            np.asarray(state_row, dtype=np.float64).reshape(-1), dof_cfg
+        ),
+        dtype=np.float64,
+    )
+    if relative_action_frame not in ("base", "body"):
+        raise ValueError(f"Unsupported relative_action_frame: {relative_action_frame}")
+    if relative_action_frame == "body":
+        from wall_x.inference.cerebellum.data.codec import legacy_master_relative_body
+        from wall_x.inference.cerebellum.data.se3 import row6d_to_R
+
+        dims = [int(v) for k, v in dof_cfg.items() if k != "action_padding"]
+        if dims != [3, 6, 1, 3, 6, 1] or action.shape[1] != 20 or state.size != 20:
+            raise ValueError("Body-frame evaluation requires dual-arm pos3/row6d/grip1")
+        arms = []
+        for c in (0, 10):
+            r0, ok0 = row6d_to_R(state[c + 3 : c + 9])
+            rm, okm = row6d_to_R(action[:, c + 3 : c + 9])
+            if not ok0.all() or not okm.all():
+                raise ValueError("Invalid row-6D rotation in evaluation data")
+            arms.append(
+                legacy_master_relative_body(
+                    state[c : c + 3], r0, action[:, c : c + 3], rm, action[:, c + 9]
+                )
+            )
+        return np.concatenate(arms, axis=-1).astype(np.float32)
+
+    parts: list[np.ndarray] = []
+    cursor = 0
+    for key, dim in dof_cfg.items():
+        if key == "action_padding":
+            continue
+        dim = int(dim)
+        action_slice = action[:, cursor : cursor + dim]
+        state_slice = state[cursor : cursor + dim]
+        if "relative" not in key:
+            parts.append(action_slice)
+        elif "rotation" in key:
+            parts.append(
+                _compute_delta_from_state_and_abs_rot(action_slice, state_slice)
+            )
+        else:
+            parts.append(action_slice - state_slice[np.newaxis, :])
+        cursor += dim
+    if not parts:
+        return action.astype(np.float32)
+    return np.concatenate(parts, axis=1).astype(np.float32)
+
+
 def strip_padding_columns(arr: np.ndarray, config_block: dict[str, int]) -> np.ndarray:
     """Drop ``action_padding`` columns from a [T, D] action chunk."""
     arr = np.asarray(arr, dtype=np.float32)
@@ -290,20 +367,20 @@ def build_state_payload(
 ) -> dict[str, list[float]]:
     """Build websocket ``state`` dict from a flat proprio vector."""
     state_vec = np.asarray(state_vec, dtype=np.float32).reshape(-1)
+    agent_cfg = _agent_pos_config(train_config)
+    uses_rot6 = any("rotation_6d" in str(key).lower() for key in agent_cfg)
 
-    # LeRobot dual-arm export in this workflow is already raw follow-pos 14D:
-    # [L_pos3, L_rot3, L_grip1, R_pos3, R_rot3, R_grip1].
-    # Prefer direct passthrough and avoid parsing with agent_pos_config
-    # (which may be 6D/padded and would mis-slice a 14D state).
-    if state_vec.shape[0] >= 14:
+    # 14D exports are already follow-pos: pos3 + euler3 + grip, twice.
+    # 6D layouts (Wall-OSS 20D + padding) must be sliced by agent_pos_config
+    # and converted to euler before the websocket, or the first 14 numbers
+    # mix rotation-6D components into the right arm.
+    if not uses_rot6 and state_vec.shape[0] >= 14:
         return {
             "follow1_pos": state_vec[:7].tolist(),
             "follow2_pos": state_vec[7:14].tolist(),
         }
-    if state_vec.shape[0] >= 7:
+    if not uses_rot6 and state_vec.shape[0] >= 7:
         return {"follow2_pos": state_vec.tolist()}
-
-    agent_cfg = _agent_pos_config(train_config)
 
     if agent_cfg:
         has_left = any(k.startswith("follow_left_") for k in agent_cfg)
@@ -397,7 +474,13 @@ def extract_action_chunk_from_response(
     train_config: dict[str, Any],
 ) -> np.ndarray:
     if "predict_action" in result:
-        return decode_predict_action(result["predict_action"], train_config)
+        chunk = decode_predict_action(result["predict_action"], train_config)
+        if "valid_rows" in result:
+            valid = np.asarray(result["valid_rows"]).reshape(-1)
+            if valid.size != 1 or not 0 < int(valid[0]) <= len(chunk):
+                raise ValueError("Invalid valid_rows for a single observation")
+            chunk = chunk[: int(valid[0])]
+        return chunk
 
     if "follow2_pos" in result and "follow1_pos" in result:
         return extract_follow_pos_14d_from_response(result)
@@ -622,6 +705,42 @@ def load_episode_arrays(
     return episode
 
 
+def build_cerebellum_request(
+    episode: EpisodeArrays, local_idx: int, train_config: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Opt-in recorded history; action[j] represents command[j + offset]."""
+    settings = (train_config.get("openloop") or {}).get("cerebellum")
+    if settings is None:
+        return None
+    length = int(settings.get("history_length", 0))
+    offset = int(settings.get("action_time_offset", 0))
+    if length not in (0, 2, 4) or offset < 0:
+        raise ValueError("History must be L=0/2/4 with a nonnegative action offset")
+    if episode.states.shape[1] != 20 or episode.actions.shape[1] != 20:
+        raise ValueError("Cerebellum LeRobot history currently requires 20D arms")
+    cb = {"ctrl_id": int(settings.get("ctrl_id", 0))}
+    if settings.get("control_context") is not None:
+        cb["control_context"] = settings["control_context"]
+    if length and local_idx >= length + offset:
+        cb["hist_follow"] = np.pad(
+            episode.states[local_idx - length : local_idx], ((0, 0), (0, 6))
+        )
+        cb["hist_cmd"] = np.pad(
+            episode.actions[local_idx - length - offset : local_idx - offset],
+            ((0, 0), (0, 6)),
+        )
+    if settings.get("noise_seed") is not None:
+        import torch
+
+        horizon = int(train_config.get("action_horizon", 32))
+        seed = int(settings["noise_seed"]) + episode.episode_index * 10000
+        seed += local_idx + episode.frame_offset
+        cb["init_noise"] = torch.randn(
+            (1, horizon, 26), generator=torch.Generator().manual_seed(seed)
+        ).numpy()
+    return cb
+
+
 def build_obs_payload(
     episode: EpisodeArrays,
     frame_idx: int,
@@ -654,11 +773,15 @@ def build_obs_payload(
             ref_shape = (256, 256, 3)
         views[ws_key] = encode_image_rgb(np.zeros(ref_shape, dtype=np.uint8))
 
-    return {
+    payload = {
         "state": build_state_payload(state, train_config),
         "views": views,
         "instruction": episode.instruction,
     }
+    cb = build_cerebellum_request(episode, local_idx, train_config)
+    if cb is not None:
+        payload["cerebellum"] = cb
+    return payload
 
 
 def _dim_label(i: int, dim: int) -> str:
@@ -727,9 +850,9 @@ def plot_openloop(
 
     gt_rows = np.asarray(action_gt_list, dtype=np.float32)
     pred_rows = np.asarray(action_pred_list, dtype=np.float32)
-    assert (
-        gt_rows.shape == pred_rows.shape
-    ), f"shape mismatch: pred={pred_rows.shape} gt={gt_rows.shape}"
+    assert gt_rows.shape == pred_rows.shape, (
+        f"shape mismatch: pred={pred_rows.shape} gt={gt_rows.shape}"
+    )
     n, dim = gt_rows.shape
 
     fig, axes = plt.subplots(dim, 1, figsize=(12, 3.5 * dim), sharex=True)
@@ -844,6 +967,11 @@ async def run_openloop_eval(
                 num_steps,
                 f", ~{expected_decodes} obs frames" if expected_decodes >= 0 else "",
             )
+            cb_settings = (train_config.get("openloop") or {}).get("cerebellum") or {}
+            history_prefix = int(cb_settings.get("history_length", 0)) + int(
+                cb_settings.get("action_time_offset", 0)
+            )
+            tabular_start = max(0, tabular_start - history_prefix)
             episode = load_episode_arrays(
                 dataset_root,
                 ep_idx,
@@ -860,13 +988,14 @@ async def run_openloop_eval(
                 episode.states.shape[0],
             )
 
-            gt_full = np.asarray(episode.actions, dtype=np.float32)
-            if gt_full.ndim == 1:
-                gt_full = gt_full[np.newaxis, :]
+            gt_abs = np.asarray(episode.actions, dtype=np.float64)
+            if gt_abs.ndim == 1:
+                gt_abs = gt_abs[np.newaxis, :]
+            state_abs = np.asarray(episode.states, dtype=np.float64)
             dof_cfg = _dof_config(train_config)
-            if dof_cfg:
-                gt_full = strip_padding_columns(gt_full, dof_cfg)
-            pred_full = np.full_like(gt_full, np.nan)
+            target_dim = real_vector_dim(dof_cfg) if dof_cfg else gt_abs.shape[1]
+            pred_full = np.full((gt_abs.shape[0], target_dim), np.nan, dtype=np.float32)
+            gt_full = np.full_like(pred_full, np.nan)
             aligned_gt: list[list[float]] = []
             aligned_pred: list[list[float]] = []
             obs_infer_points: list[tuple[int, int]] = []
@@ -899,10 +1028,10 @@ async def run_openloop_eval(
                 pred_chunk = extract_action_chunk_from_response(result, train_config)
                 if pred_chunk.ndim == 1:
                     pred_chunk = pred_chunk[np.newaxis, :]
-                if pred_chunk.shape[1] != gt_full.shape[1]:
+                if pred_chunk.shape[1] != target_dim:
                     raise ValueError(
                         f"Prediction action dim {pred_chunk.shape[1]} does not match "
-                        f"dataset action dim {gt_full.shape[1]}."
+                        f"training target dim {target_dim}."
                     )
                 record_n = min(
                     step_stride, action_horizon, num_steps - idx, pred_chunk.shape[0]
@@ -911,7 +1040,14 @@ async def run_openloop_eval(
                     break
 
                 local_idx = idx - episode.frame_offset
-                gt_chunk = gt_full[local_idx : local_idx + record_n]
+                gt_chunk = chunk_to_training_relative(
+                    gt_abs[local_idx : local_idx + record_n],
+                    state_abs[local_idx],
+                    dof_cfg,
+                    relative_action_frame=(train_config.get("data") or {}).get(
+                        "relative_action_frame", "base"
+                    ),
+                )
                 pred_chunk = pred_chunk[:record_n]
                 record_n = min(record_n, pred_chunk.shape[0], gt_chunk.shape[0])
                 if record_n <= 0:
@@ -921,6 +1057,7 @@ async def run_openloop_eval(
                 obs_infer_points.append((row0, idx))
 
                 pred_full[local_idx : local_idx + record_n] = pred_chunk[:record_n]
+                gt_full[local_idx : local_idx + record_n] = gt_chunk[:record_n]
                 aligned_gt.extend(gt_chunk[:record_n].tolist())
                 aligned_pred.extend(pred_chunk[:record_n].tolist())
 
@@ -954,9 +1091,21 @@ async def run_openloop_eval(
                 "action_horizon": action_horizon,
                 "stride": step_stride,
                 "mean_l1": action_l1,
+                "evaluated_frames": int(valid_mask.sum()),
+                "action_dim": target_dim,
+                "relative_action_frame": (train_config.get("data") or {}).get(
+                    "relative_action_frame", "base"
+                ),
                 "state_key": state_key,
                 "action_key": action_key,
             }
+            np.savez_compressed(
+                save_root / f"{ep_tag}_aligned.npz",
+                prediction=pred_full[valid_mask],
+                ground_truth=gt_full[valid_mask],
+                frame_indices=np.flatnonzero(valid_mask) + episode.frame_offset,
+                obs_infer_points=np.asarray(obs_infer_points),
+            )
             summary_path = save_root / f"{ep_tag}_summary.json"
             summary_path.write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2) + "\n",

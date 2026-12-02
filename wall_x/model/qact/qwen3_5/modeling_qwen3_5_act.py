@@ -509,6 +509,9 @@ class Qwen3_5_VLATextModel(Qwen3_5TextModel, ActionModelMixMin):
             )
 
         position_ids_were_none = position_ids is None
+        cb_layout = kwargs.pop(
+            "cb_layout", None
+        )  # Cerebellum flow-row layout
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
@@ -569,7 +572,35 @@ class Qwen3_5_VLATextModel(Qwen3_5TextModel, ActionModelMixMin):
                 raise RuntimeError(
                     "Packed Qwen3.5 requires a packing-safe 2-D or FlashMask backend"
                 )
-        if self.config._attn_implementation in ATTENTION_TYPES_WITH_2D_MASK:
+        if (
+            cb_layout is not None
+            and self.config._attn_implementation in ATTENTION_TYPES_WITH_2D_MASK
+        ):
+            # Cerebellum blocks on an SDPA backend (serving on GPUs without the flash_mask kernel, e.g. sm_120; 10-05):
+            # the very FlashMask columns of training, expanded to a dense visibility mask [B, S, S].  Rows that see no
+            # key (padding rows) attend to themselves so no NaN leaks through the value products.
+            from wall_x.model.cerebellum.forward import apply_mask as _cb_apply_mask
+            from wall_x.model.cerebellum.layout import dense_from_startend as _cb_dense
+
+            _se = self._update_joint_attention_flash_mask(
+                attention_mask=attention_mask,
+                moe_token_types=action_mask,
+                positional_masks=positional_masks,
+                batch_size=inputs_embeds.shape[0],
+                seq_len=inputs_embeds.shape[1],
+                device=inputs_embeds.device,
+                pack_seq_lens=pack_seq_lens,
+            )
+            _se = _cb_apply_mask(_se, action_mask, cb_layout)
+            causal_mask = _cb_dense(_se)
+            _empty = ~causal_mask.any(dim=-1)
+            causal_mask = causal_mask | (
+                torch.eye(
+                    causal_mask.shape[-1], dtype=torch.bool, device=causal_mask.device
+                )[None]
+                & _empty[..., None]
+            )
+        elif self.config._attn_implementation in ATTENTION_TYPES_WITH_2D_MASK:
             if (
                 attention_mask is not None
                 and inputs_embeds.shape[1] > 1
@@ -600,6 +631,10 @@ class Qwen3_5_VLATextModel(Qwen3_5TextModel, ActionModelMixMin):
                 device=inputs_embeds.device,
                 pack_seq_lens=pack_seq_lens,
             )
+            if cb_layout is not None:
+                from wall_x.model.cerebellum.forward import apply_mask as _cb_apply_mask
+
+                causal_mask = _cb_apply_mask(causal_mask, action_mask, cb_layout)
         else:
             causal_mask = create_causal_mask(
                 config=self.config,
@@ -641,6 +676,19 @@ class Qwen3_5_VLATextModel(Qwen3_5TextModel, ActionModelMixMin):
             position_ids = self._update_position_ids(
                 position_ids, action_mask, positional_masks, pack_seq_lens
             )
+        if cb_layout is not None:
+            if (
+                self.config._attn_implementation not in ATTENTION_TYPES_WITH_FLASH_MASK
+                and self.config._attn_implementation not in ATTENTION_TYPES_WITH_2D_MASK
+            ):
+                raise RuntimeError(
+                    "Cerebellum blocks need a FlashMask or a dense-mask (SDPA) attention backend"
+                )
+            from wall_x.model.cerebellum.forward import (
+                apply_positions as _cb_apply_positions,
+            )
+
+            position_ids = _cb_apply_positions(position_ids, action_mask, cb_layout)
 
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
@@ -680,6 +728,17 @@ class Qwen3_5_VLATextModel(Qwen3_5TextModel, ActionModelMixMin):
                 action_mask,
                 batch_size=inputs_embeds.shape[0],
                 seq_len=inputs_embeds.shape[1],
+            )
+
+        if kwargs.pop("_cb_prepare_only", False):
+            if self.training or torch.is_grad_enabled() or past_key_values is not None or use_cache:
+                raise RuntimeError("Prepared Cerebellum context is inference-only without KV cache")
+            return dict(
+                inputs_embeds=hidden_states, position_embeddings=position_embeddings,
+                causal_mask=causal_mask, linear_attn_mask=linear_attn_mask,
+                position_ids=position_ids, cache_position=cache_position,
+                action_mask=action_mask, two_expert_layout=two_expert_layout,
+                extra_kwargs=dict(kwargs, pack_cu_seqlens=pack_cu_seqlens),
             )
 
         for layer_idx, decoder_layer in enumerate(
@@ -980,6 +1039,8 @@ class Qwen3_5_VLAModel(Qwen3_5Model, ActionModelMixMin):
         action_mask = None
         adarms_cond = None
         flow = None
+        cb_action_embeds = kwargs.pop("cb_action_embeds", None)
+        cb_adarms_cond = kwargs.pop("cb_adarms_cond", None)
 
         processor_action_chunk = action_chunk
         processor_sample_time = sample_time
@@ -1036,6 +1097,16 @@ class Qwen3_5_VLAModel(Qwen3_5Model, ActionModelMixMin):
             action_mask = input_ids == self.action_token_id_set["action_token_id"]
             if packing_dp_dummy:
                 action_mask[:, -dummy_action_horizon:] = True
+        if cb_action_embeds is not None:
+            if packing_active:
+                raise NotImplementedError(
+                    "Cerebellum rows are not supported with sequence packing"
+                )
+            noisy_action_embeds = cb_action_embeds[
+                :, :, : self.config.vla_config.dim_inputs[1]
+            ].to(inputs_embeds.dtype)
+            adarms_cond = cb_adarms_cond
+            action_mask = input_ids == self.action_token_id_set["action_token_id"]
 
         # Build the MoT two-expert layout BEFORE the vision tower: its
         # construction reads token counts back to the host (cudaStreamSync).
@@ -1200,6 +1271,9 @@ class Qwen3_5_VLAModel(Qwen3_5Model, ActionModelMixMin):
             **kwargs,
         )
 
+        if kwargs.get("_cb_prepare_only", False):
+            return outputs
+
         if packing_dp_dummy:
             outputs.last_hidden_state = outputs.last_hidden_state[:, :original_seq_len]
 
@@ -1263,6 +1337,39 @@ class Qwen3_5_VLAForConditionalGeneration(
             # Built with the model so that checkpoint twin weights load into
             # them like any other parameter.
             install_twins(self.model)
+        # Cerebellum (Follow / Command rows): attach the cb_* parameters AFTER
+        # post_init so they stay zero-initialised (warm start = the old path).
+        cb_cfg = getattr(config.vla_config, "cerebellum", None)
+        if isinstance(cb_cfg, dict) and cb_cfg.get("enabled", False):
+            from wall_x.model.cerebellum.rows import attach_cerebellum
+
+            if getattr(config.vla_config, "action_linear_attention", False):
+                raise ValueError(
+                    "Cerebellum blocks need action_linear_attention=False "
+                    "(flow rows must bypass the GatedDeltaNet scan)"
+                )
+            blocks = cb_cfg.get("blocks") or {}
+            attach_cerebellum(
+                self.model.action_processor,
+                L_max=int(blocks.get("L_max", 4)),
+                H_max=int(blocks.get("H_max", 32)),
+                r_init=str(cb_cfg.get("r_init", "zero")),
+                r_gate_in=cb_cfg.get("r_gate_in"),
+                r_gate_out=cb_cfg.get("r_gate_out"),
+                r_gate_in_init=float(cb_cfg.get("r_gate_in_init", 0.0)),
+                r_gate_out_init=float(cb_cfg.get("r_gate_out_init", 0.0)),
+                r_input=str(cb_cfg.get("r_input", "all")),
+                token_layout=str(cb_cfg.get("token_layout", "shared") or "shared"),
+            )
+
+    def generate_flow_action(self, *args, **kwargs):
+        """Keep dual-head checkpoints out of the plain action-head sampler."""
+        cb_config = getattr(self.config.vla_config, "cerebellum", None)
+        if isinstance(cb_config, dict) and cb_config.get("enabled", False):
+            raise NotImplementedError(
+                "Use WallxModelWrapper.infer_flow_action for Cerebellum checkpoints"
+            )
+        return super().generate_flow_action(*args, **kwargs)
 
     def set_normalizer(self, normalizer_action, normalizer_propri):
         self.action_preprocessor.set_normalizer(normalizer_action, normalizer_propri)
@@ -1309,6 +1416,13 @@ class Qwen3_5_VLAForConditionalGeneration(
         num_history_per_image: list[int] | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple | Qwen3_5VLAModelOutputWithPast:
+
+        cb_config = getattr(self.config.vla_config, "cerebellum", None)
+        if isinstance(cb_config, dict) and cb_config.get("enabled", False):
+            raise NotImplementedError(
+                "Cerebellum training/AR forward is not supported by this inference port; "
+                "use wall_x.model.cerebellum.sample.sample for flow inference"
+            )
 
         positional_masks = kwargs.get("positional_masks")
         packing_active = bool(

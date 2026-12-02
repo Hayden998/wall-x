@@ -10,7 +10,6 @@ from torch.distributed.fsdp import MixedPrecision as MP
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 
-from peft import LoraConfig, get_peft_model
 
 from transformers import GenerationMixin
 from transformers.utils import logging
@@ -671,6 +670,8 @@ class ActionGenerationMixin(GenerationMixin):
         self, r=8, lora_alpha=32, target_modules=["q_proj", "v_proj"], lora_dropout=0.1
     ):
         """Add LoRA adapters"""
+        from peft import LoraConfig, get_peft_model
+
         config = LoraConfig(
             r=r,
             lora_alpha=lora_alpha,

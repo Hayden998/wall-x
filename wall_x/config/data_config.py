@@ -69,7 +69,20 @@ class LeRobotDataConfig(DataConfig):
     action_history_length: int = 1
 
 
+@dataclass
+class InferenceDatasetV2Config(DataConfig):
+    """Saved Dataset V2 processor contract; no training reader is registered."""
+
+    dataset_type: str = "x2robot_v2"
+    dataset_config_path: Optional[str] = None
+    dataset_config_effective: Optional[Dict[str, Any]] = None
+    padding_side: str = "right"
+    state_bins: int = 256
+    noise_scheduler: Optional[Dict[str, Any]] = None
+
+
 __all__ = [
     "DataConfig",
     "LeRobotDataConfig",
+    "InferenceDatasetV2Config",
 ]

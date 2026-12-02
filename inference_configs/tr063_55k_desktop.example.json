@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "checkpoint_dir": "../checkpoints/tr063_2b_55k/0_55000",
+  "golden_path": "../checkpoints/tr063_2b_55k/0_55000/golden_selfcheck.npz",
+  "norm_key": "x2_normal",
+  "robot_id": "10070",
+  "device": "cuda:0",
+  "precision": "mixed_bfloat16",
+  "robot_type": "desktop",
+  "action_horizon": 32,
+  "num_inference_timesteps": 10,
+  "max_history_steps": 4,
+  "follow_gripper_zero_left": 0.1033,
+  "follow_gripper_zero_right": 0.0836,
+  "allow_client_gripper_zero": false,
+  "allow_client_control_context": true,
+  "control_context_file": null,
+  "vision_attention": "sdpa",
+  "compile_mode": "off",
+  "rtc_enabled": false,
+  "host": "127.0.0.1",
+  "port": 43806
+}

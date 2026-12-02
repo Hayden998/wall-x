@@ -207,6 +207,13 @@ through `data.system_prompt` (the system message) and `data.instruction_label`
 inference read the same keys, so set them to whatever the checkpoint was
 trained with.
 
+### Cerebellum Dual-Head Inference
+
+Qwen3.5 Cerebellum checkpoints use a separate synchronous flow path with their
+saved field statistics and dual-token layout. See the
+[Cerebellum inference guide](docs/cerebellum_inference.md) for checkpoint assets,
+offline validation, startup options, and the 31-command output contract.
+
 ### RoboDojo Serving
 
 `wall_x.serving.robodojo` serves a checkpoint to
