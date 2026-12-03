@@ -63,6 +63,20 @@ memory and caps its own allocation.
 
 ## Start serving
 
+For deployments with a reviewed engine config and golden, prefer the unified
+path through the same shell launcher:
+
+```bash
+bash scripts/run_serving.sh \
+  --engine-config /path/to/engine.json \
+  --cuda-id 0 --host 0.0.0.0 --port 43810 \
+  --report /tmp/wallx-startup-check.json
+```
+
+This includes mandatory numerical selfcheck and the config's acceleration
+mode. See [the engine guide](cerebellum_engine.md). The checkpoint-based
+baseline launcher below remains supported:
+
 ```bash
 export ENABLE_FAST_PREPROCESS=false
 export WALLX_VISION_ATTN_IMPLEMENTATION=sdpa
@@ -113,9 +127,11 @@ grippers are not shifted.
 
 ## Exclusions
 
-AR actions, language-generation modes, RTC/prefix commitment, native/CUDA-graph
-acceleration, prefix-KV reuse, server-inferred executed history, 62D unified state and
-Cerebellum training are not included. Unsupported policy modes fail explicitly.
+AR actions, language-generation modes, RTC/prefix commitment, prefix-KV reuse,
+server-inferred executed history, 62D unified state and Cerebellum training are
+not included. CUDA Graph acceleration is available through the unified engine
+entry point described below, not the checkpoint-based baseline launcher.
+Unsupported policy modes fail explicitly.
 Non-Cerebellum inference retains its original dispatch.
 
 ## LeRobot open-loop evaluation with the repository metric

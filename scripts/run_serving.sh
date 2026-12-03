@@ -5,8 +5,17 @@ usage() {
     cat <<'EOF'
 Usage:
   bash scripts/run_serving.sh --checkpoint-path /path/to/checkpoint [options]
+  bash scripts/run_serving.sh --engine-config /path/to/engine.json [options]
 
-Required:
+Unified dual-head engine:
+  --engine-config PATH          JSON/YAML engine config; runs golden before serving.
+  --report PATH                 Write the startup selfcheck report (engine mode only).
+  Engine mode accepts --host, --port, --cuda-id and --dry-run. Model settings,
+  calibration, serialization and acceleration come from the engine config.
+  Host/port use the config unless explicitly set by CLI or HOST/PORT.
+  Legacy model options and arguments after "--" cannot be combined with this mode.
+
+Required for legacy mode:
   --checkpoint-path PATH         Checkpoint directory or checkpoint file.
 
 Common options:
@@ -31,6 +40,8 @@ Additional arguments after "--" are forwarded to launch_serving.py, for example:
 
 Environment variables can also be used, e.g. CHECKPOINT_PATH,
 TRAIN_CONFIG_PATH, PORT, CUDA_ID, ACTION_HORIZON, WALLX_ENV.
+Engine mode also accepts ENGINE_CONFIG and ENGINE_REPORT; legacy model
+environment variables are ignored in engine mode. PYTHON_BIN selects Python.
 EOF
 }
 
@@ -42,6 +53,11 @@ if [[ -d "${SOURCE_ROOT}/wall_x" ]]; then
 fi
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
+ENGINE_CONFIG="${ENGINE_CONFIG:-}"
+ENGINE_REPORT="${ENGINE_REPORT:-}"
+HOST_OVERRIDE="${HOST:-}"
+PORT_OVERRIDE="${PORT:-}"
+LEGACY_OPTIONS=()
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-}"
 TRAIN_CONFIG_PATH="${TRAIN_CONFIG_PATH:-}"
 PORT="${PORT:-32195}"
@@ -62,10 +78,30 @@ DRY_RUN=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
+    case "${1%%=*}" in
+        -h|--help|--engine-config|--report|--host|--port|--cuda-id|--dry-run) ;;
+        *) LEGACY_OPTIONS+=("$1") ;;
+    esac
     case "$1" in
         -h|--help)
             usage
             exit 0
+            ;;
+        --engine-config)
+            ENGINE_CONFIG="${2:?missing value for --engine-config}"
+            shift 2
+            ;;
+        --engine-config=*)
+            ENGINE_CONFIG="${1#*=}"
+            shift
+            ;;
+        --report)
+            ENGINE_REPORT="${2:?missing value for --report}"
+            shift 2
+            ;;
+        --report=*)
+            ENGINE_REPORT="${1#*=}"
+            shift
             ;;
         --checkpoint-path)
             CHECKPOINT_PATH="${2:?missing value for --checkpoint-path}"
@@ -85,18 +121,22 @@ while [[ $# -gt 0 ]]; do
             ;;
         --port)
             PORT="${2:?missing value for --port}"
+            PORT_OVERRIDE="${PORT}"
             shift 2
             ;;
         --port=*)
             PORT="${1#*=}"
+            PORT_OVERRIDE="${PORT}"
             shift
             ;;
         --host)
             HOST="${2:?missing value for --host}"
+            HOST_OVERRIDE="${HOST}"
             shift 2
             ;;
         --host=*)
             HOST="${1#*=}"
+            HOST_OVERRIDE="${HOST}"
             shift
             ;;
         --env)
@@ -207,6 +247,36 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+launch() {
+    printf 'Launching Wall-X serving:\n'
+    printf '  %q' "${CMD[@]}"
+    printf '\n'
+    if [[ "${DRY_RUN}" == "1" ]]; then
+        exit 0
+    fi
+    exec "${CMD[@]}"
+}
+
+export CUDA_VISIBLE_DEVICES="${CUDA_ID}"
+
+if [[ -n "${ENGINE_CONFIG}" ]]; then
+    if (( ${#LEGACY_OPTIONS[@]} )); then
+        printf 'error: --engine-config cannot be combined with legacy options: %s\n' "${LEGACY_OPTIONS[*]}" >&2
+        echo 'Put model, calibration and output settings in the engine config.' >&2
+        exit 2
+    fi
+    CMD=("${PYTHON_BIN}" -m scripts.cerebellum_inference serve --config "${ENGINE_CONFIG}")
+    [[ -z "${ENGINE_REPORT}" ]] || CMD+=(--report "${ENGINE_REPORT}")
+    [[ -z "${HOST_OVERRIDE}" ]] || CMD+=(--host "${HOST_OVERRIDE}")
+    [[ -z "${PORT_OVERRIDE}" ]] || CMD+=(--port "${PORT_OVERRIDE}")
+    launch
+fi
+
+if [[ -n "${ENGINE_REPORT}" ]]; then
+    echo 'error: --report requires --engine-config.' >&2
+    exit 2
+fi
+
 if [[ -z "${CHECKPOINT_PATH}" ]]; then
     echo "error: --checkpoint-path is required." >&2
     echo >&2
@@ -214,7 +284,6 @@ if [[ -z "${CHECKPOINT_PATH}" ]]; then
     exit 2
 fi
 
-export CUDA_VISIBLE_DEVICES="${CUDA_ID}"
 export ENABLE_FAST_PREPROCESS="${ENABLE_FAST_PREPROCESS:-true}"
 
 CMD=(
@@ -256,12 +325,4 @@ fi
 
 CMD+=("${EXTRA_ARGS[@]}")
 
-printf 'Launching Wall-X serving:\n'
-printf '  %q' "${CMD[@]}"
-printf '\n'
-
-if [[ "${DRY_RUN}" == "1" ]]; then
-    exit 0
-fi
-
-exec "${CMD[@]}"
+launch

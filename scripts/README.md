@@ -63,6 +63,56 @@ You can also pass a complete harrix eval config:
 python scripts/infer_libero.py --config /path/to/eval_config.yml
 ```
 
+## WebSocket serving
+
+The existing checkpoint-based launcher remains available:
+
+```bash
+bash scripts/run_serving.sh \
+  --checkpoint-path /path/to/checkpoint \
+  --port 43810 --serialize-actions
+```
+
+For the synchronous dual-head engine, use its reviewed JSON/YAML configuration:
+
+```bash
+bash scripts/run_serving.sh \
+  --engine-config /path/to/engine.json \
+  --cuda-id 0 --host 0.0.0.0 --port 43810 \
+  --report /tmp/wallx-startup-check.json
+```
+
+This routes to the same unified engine used by the SDK validation workflow:
+checkpoint/calibration fingerprints and the existing golden must pass before
+the WebSocket server opens. The engine config selects `off`, `prepared` or
+`cuda_graph` acceleration and returns serialized desktop actions.
+No checkpoint path or `--serialize-actions` flag is needed in this mode.
+
+Host and port come from the engine config unless overridden explicitly by
+`--host` / `--port` or the `HOST` / `PORT` environment variables; CLI values
+take precedence. The launcher's legacy address defaults do not override the
+engine config. `--cuda-id` (or `CUDA_ID`, default 0) sets CUDA visibility;
+the config's `device` refers to that visible device list, normally `cuda:0`.
+`PYTHON_BIN` selects the interpreter. `ENGINE_CONFIG` and `ENGINE_REPORT`
+are environment alternatives to `--engine-config` and `--report`.
+
+Model settings, preprocessing and calibration come from the engine config.
+Legacy model environment variables such as `CHECKPOINT_PATH` are ignored
+in engine mode. Explicit legacy CLI options, including `--checkpoint-path`,
+`--train-config-path`, `--serialize-actions` and arguments after `--`, are
+rejected rather than silently ignored. Put those settings in the engine config.
+`--report` is supported only with `--engine-config`; its parent directory
+must exist.
+
+Add `--dry-run` to print the resolved command without importing Python,
+checking assets, loading the model or opening a socket. Relative engine asset
+paths resolve against the config file. Use the actual robot's reviewed
+calibration and matching golden, not another robot's example offsets.
+
+See [the engine guide](../docs/cerebellum_engine.md) and
+[the acceleration guide](../docs/inference_acceleration.md) for configuration,
+golden lifecycle and deployment requirements.
+
 ## RoboDojo serving
 
 `run_robodojo_serving.sh` serves a flow checkpoint over the RoboDojo

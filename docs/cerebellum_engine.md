@@ -2,8 +2,9 @@
 
 This entry point targets the migrated TR-063 2B dual-head checkpoint, synchronous
 Flow inference, and the desktop client protocol. It does not enable training,
-fine-tuning, RTC, compilation, or robot actuation. The legacy serving CLI remains
-available for existing deployments.
+fine-tuning, RTC, or robot actuation. Supported acceleration modes are described
+in [the acceleration guide](inference_acceleration.md). The legacy serving CLI
+remains available for existing deployments.
 
 ## One configuration for checking and serving
 
@@ -13,7 +14,25 @@ configuration file, not the working directory. Quote the robot ID as a string.
 The supplied gripper offsets and robot ID belong to the previously validated
 10070 spoon replay; they are not calibration defaults for every robot.
 
-Run from the repository root in the inference environment:
+The recommended serving launcher is the existing public shell script:
+
+```bash
+bash scripts/run_serving.sh \
+  --engine-config /path/to/engine.json \
+  --cuda-id 0 --host 0.0.0.0 --port 43810 \
+  --report /tmp/wallx-startup-check.json
+```
+
+Without explicit host/port arguments or HOST/PORT environment settings, the
+engine config's address is preserved. These deployment-only overrides do not
+change golden semantics. The config's device index is relative to
+`--cuda-id` / `CUDA_ID`. `PYTHON_BIN` selects the interpreter; `--dry-run`
+prints the command without loading the model. Legacy model flags cannot be
+mixed with `--engine-config`: the JSON/YAML owns model, calibration and output
+settings. The report's parent directory must exist.
+
+For configuration inspection, standalone checks or direct Python serving,
+run from the repository root in the inference environment:
 
 ```bash
 python -m scripts.cerebellum_inference show-config --config /path/to/engine.json

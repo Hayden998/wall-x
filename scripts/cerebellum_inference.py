@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from wall_x.inference.cerebellum.config import WallXEngineConfig
@@ -15,6 +15,8 @@ def main():
     )
     parser.add_argument("--config", required=True)
     parser.add_argument("--report")
+    parser.add_argument("--host", help="Override the engine bind address")
+    parser.add_argument("--port", type=int, help="Override the engine bind port")
     args = parser.parse_args()
     try:
         run(args)
@@ -36,6 +38,12 @@ def main():
 
 def run(args):
     config = WallXEngineConfig.from_file(args.config)
+    overrides = {
+        name: getattr(args, name)
+        for name in ("host", "port")
+        if getattr(args, name, None) is not None
+    }
+    config = replace(config, **overrides)
     if args.command == "show-config":
         print(json.dumps(asdict(config), indent=2))
         return
