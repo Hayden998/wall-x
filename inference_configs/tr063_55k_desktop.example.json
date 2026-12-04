@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "checkpoint_dir": "../checkpoints/tr063_2b_55k/0_55000",
-  "golden_path": "../checkpoints/tr063_2b_55k/0_55000/golden_selfcheck.npz",
+  "checkpoint_dir": "..",
+  "golden_path": "golden_selfcheck.npz",
   "norm_key": "x2_normal",
   "robot_id": "10070",
   "device": "cuda:0",

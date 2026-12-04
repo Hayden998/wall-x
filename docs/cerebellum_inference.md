@@ -68,29 +68,16 @@ path through the same shell launcher:
 
 ```bash
 bash scripts/run_serving.sh \
-  --engine-config /path/to/engine.json \
+  --checkpoint-path /path/to/checkpoint \
   --cuda-id 0 --host 0.0.0.0 --port 43810 \
   --report /tmp/wallx-startup-check.json
 ```
 
 This includes mandatory numerical selfcheck and the config's acceleration
-mode. See [the engine guide](cerebellum_engine.md). The checkpoint-based
-baseline launcher below remains supported:
-
-```bash
-export ENABLE_FAST_PREPROCESS=false
-export WALLX_VISION_ATTN_IMPLEMENTATION=sdpa
-bash scripts/run_serving.sh \
-  --checkpoint-path /path/to/tr063_2b_55k/0_55000 \
-  --port 43801 --cuda-id 0 --robot-type desktop --action-horizon 32 \
-  --serialize-actions -- \
-  --model-config.norm-key ex_normal \
-  --model-config.end-effector-type gripper-G
-```
-
-Choose an available port and the actual robot embodiment/end effector. The example
-is for an EX desktop embodiment. This baseline reruns the full model each flow
-step; it is not a low-latency native runtime.
+mode, discovered from `<checkpoint>/deployment/engine.json`. See
+[the engine guide](cerebellum_engine.md). For ordinary checkpoints without that
+file, the launcher retains its legacy path. Use the checkpoint's own saved
+training/processor configuration and the actual robot's calibration. Do not substitute a different run's training YAML.
 
 ## History and calibration
 
@@ -113,10 +100,13 @@ The builder rebases to the current follow pose and normalizes with saved
 statistics. Command-history tail values are unused. Requests without history
 use L=0; the server does not infer executed history from its previous predictions.
 
-Startup calibration uses SERVE_CONTROL_CONTEXT_FILE and
-SERVE_FOLLOW_GRIPPER_ZERO_LEFT / SERVE_FOLLOW_GRIPPER_ZERO_RIGHT. Request
-overrides require SERVE_CONTROL_CONTEXT_CLIENT=1 or
-SERVE_FOLLOW_GRIPPER_ZERO_CLIENT=1, respectively. Controller codes are seven
+For the unified launcher, set calibration and client-override policy in
+`deployment/engine.json`. The engine applies these settings before model imports.
+The underlying legacy policy uses SERVE_CONTROL_CONTEXT_FILE and
+SERVE_FOLLOW_GRIPPER_ZERO_LEFT / SERVE_FOLLOW_GRIPPER_ZERO_RIGHT, with
+SERVE_CONTROL_CONTEXT_CLIENT and SERVE_FOLLOW_GRIPPER_ZERO_CLIENT controlling
+request overrides. Do not use those environment variables to override the
+unified engine config. Controller codes are seven
 normalized values (or null) per arm; only calibrated kept parameters may be set.
 
 Controller context and follow-gripper zero calibration use the portable
@@ -130,7 +120,7 @@ grippers are not shifted.
 AR actions, language-generation modes, RTC/prefix commitment, prefix-KV reuse,
 server-inferred executed history, 62D unified state and Cerebellum training are
 not included. CUDA Graph acceleration is available through the unified engine
-entry point described below, not the checkpoint-based baseline launcher.
+entry point, including automatic discovery by the checkpoint-based launcher.
 Unsupported policy modes fail explicitly.
 Non-Cerebellum inference retains its original dispatch.
 

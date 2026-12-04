@@ -65,49 +65,71 @@ python scripts/infer_libero.py --config /path/to/eval_config.yml
 
 ## WebSocket serving
 
-The existing checkpoint-based launcher remains available:
+Use the same checkpoint argument for ordinary models and dual-head deployments:
 
 ```bash
 bash scripts/run_serving.sh \
   --checkpoint-path /path/to/checkpoint \
-  --port 43810 --serialize-actions
+  --cuda-id 0 --host 0.0.0.0 --port 43810
 ```
 
-For the synchronous dual-head engine, use its reviewed JSON/YAML configuration:
+When `deployment/engine.json` exists inside the checkpoint, the launcher
+automatically uses the unified synchronous engine. That config selects
+`off`, `prepared` or `cuda_graph` acceleration; the engine verifies assets
+and the reviewed golden before opening the WebSocket server. Desktop actions
+are already serialized; `--serialize-actions` is accepted but unnecessary.
+Without deployment settings, ordinary models keep the legacy launcher and
+return raw actions by default; use `--serialize-actions` if needed.
 
-```bash
-bash scripts/run_serving.sh \
-  --engine-config /path/to/engine.json \
-  --cuda-id 0 --host 0.0.0.0 --port 43810 \
-  --report /tmp/wallx-startup-check.json
+A portable dual-head checkpoint has this layout:
+
+```text
+checkpoint/
+  model.safetensors
+  config.json
+  config.yml
+  serving_assets/
+  ... tokenizer and normalizer assets ...
+  deployment/
+    engine.json
+    golden_selfcheck.npz
 ```
 
-This routes to the same unified engine used by the SDK validation workflow:
-checkpoint/calibration fingerprints and the existing golden must pass before
-the WebSocket server opens. The engine config selects `off`, `prepared` or
-`cuda_graph` acceleration and returns serialized desktop actions.
-No checkpoint path or `--serialize-actions` flag is needed in this mode.
+Set `checkpoint_dir: ".."` and `golden_path: "golden_selfcheck.npz"` in the
+deployment config, along with the actual robot's reviewed calibration.
+Paths resolve against the config file, so copying the complete directory
+preserves them. Existing exported bundles with `golden_path:
+"../golden_selfcheck.npz"` are also supported. Model maintainers must supply
+the existing reviewed golden; startup never generates or replaces it.
 
-Host and port come from the engine config unless overridden explicitly by
-`--host` / `--port` or the `HOST` / `PORT` environment variables; CLI values
-take precedence. The launcher's legacy address defaults do not override the
-engine config. `--cuda-id` (or `CUDA_ID`, default 0) sets CUDA visibility;
-the config's `device` refers to that visible device list, normally `cuda:0`.
-`PYTHON_BIN` selects the interpreter. `ENGINE_CONFIG` and `ENGINE_REPORT`
-are environment alternatives to `--engine-config` and `--report`.
+A recognized dual-head model without deployment settings is rejected rather
+than silently falling back to a service without selfcheck. Malformed configs,
+checkpoint mismatches and missing golden files also fail startup. A directory,
+a checkpoint file within it, or a symlink can be passed to `--checkpoint-path`.
+
+For an explicit JSON/YAML deployment override, use `--engine-config`.
+If an explicit `--checkpoint-path` is also supplied, the config must resolve
+to that checkpoint. This supports robot-specific configs without editing the
+shared model directory. A `CHECKPOINT_PATH` environment value does not override
+an explicitly selected engine config.
+
+Host/port use the deployment config unless overridden by `--host` /
+`--port` or `HOST` / `PORT`; CLI values take precedence. `--cuda-id`
+(or `CUDA_ID`, default 0) sets CUDA visibility; the engine's `device`
+refers to that visible list, normally `cuda:0`. `PYTHON_BIN` selects Python.
+`ENGINE_CONFIG` and `ENGINE_REPORT` are environment alternatives to
+`--engine-config` and `--report`.
 
 Model settings, preprocessing and calibration come from the engine config.
-Legacy model environment variables such as `CHECKPOINT_PATH` are ignored
-in engine mode. Explicit legacy CLI options, including `--checkpoint-path`,
-`--train-config-path`, `--serialize-actions` and arguments after `--`, are
-rejected rather than silently ignored. Put those settings in the engine config.
-`--report` is supported only with `--engine-config`; its parent directory
-must exist.
+Other legacy model environment variables are ignored in engine mode.
+Explicit model overrides such as `--train-config-path`, `--raw-actions`
+and arguments after `--` are rejected; put supported settings in the config.
+`--report /tmp/startup-check.json` writes the engine selfcheck report; its
+parent directory must exist. It is not supported by the legacy launcher.
 
-Add `--dry-run` to print the resolved command without importing Python,
-checking assets, loading the model or opening a socket. Relative engine asset
-paths resolve against the config file. Use the actual robot's reviewed
-calibration and matching golden, not another robot's example offsets.
+Add `--dry-run` to perform lightweight config discovery and print the command,
+without loading models, hashing assets or opening sockets. It is not a
+replacement for startup validation.
 
 See [the engine guide](../docs/cerebellum_engine.md) and
 [the acceleration guide](../docs/inference_acceleration.md) for configuration,

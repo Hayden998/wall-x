@@ -15,6 +15,9 @@ def main():
     )
     parser.add_argument("--config", required=True)
     parser.add_argument("--report")
+    parser.add_argument(
+        "--checkpoint-path", help="Require the config to target this checkpoint"
+    )
     parser.add_argument("--host", help="Override the engine bind address")
     parser.add_argument("--port", type=int, help="Override the engine bind port")
     args = parser.parse_args()
@@ -38,6 +41,16 @@ def main():
 
 def run(args):
     config = WallXEngineConfig.from_file(args.config)
+    if getattr(args, "checkpoint_path", None) is not None:
+        from scripts.resolve_serving_config import checkpoint_root
+
+        if Path(config.checkpoint_dir).resolve() != checkpoint_root(
+            args.checkpoint_path
+        ):
+            raise ValueError(
+                "Engine config checkpoint_dir does not match --checkpoint-path; "
+                "use a checkpoint-relative deployment config."
+            )
     overrides = {
         name: getattr(args, name)
         for name in ("host", "port")

@@ -8,12 +8,16 @@ Usage:
   bash scripts/run_serving.sh --engine-config /path/to/engine.json [options]
 
 Unified dual-head engine:
-  --engine-config PATH          JSON/YAML engine config; runs golden before serving.
+  --checkpoint-path PATH        Auto-load deployment/engine.json when present.
+  --engine-config PATH          Explicit JSON/YAML override; runs golden before serving.
   --report PATH                 Write the startup selfcheck report (engine mode only).
+  Dual-head checkpoints without a deployment config are rejected.
+  --serialize-actions is accepted in engine mode (already enabled).
   Engine mode accepts --host, --port, --cuda-id and --dry-run. Model settings,
   calibration, serialization and acceleration come from the engine config.
   Host/port use the config unless explicitly set by CLI or HOST/PORT.
-  Legacy model options and arguments after "--" cannot be combined with this mode.
+  Other legacy model options and arguments after "--" cannot be combined with this mode.
+  If both paths are explicit, the config must reference the selected checkpoint.
 
 Required for legacy mode:
   --checkpoint-path PATH         Checkpoint directory or checkpoint file.
@@ -55,6 +59,8 @@ fi
 PYTHON_BIN="${PYTHON_BIN:-python}"
 ENGINE_CONFIG="${ENGINE_CONFIG:-}"
 ENGINE_REPORT="${ENGINE_REPORT:-}"
+ENGINE_CHECKPOINT=""
+CHECKPOINT_EXPLICIT=0
 HOST_OVERRIDE="${HOST:-}"
 PORT_OVERRIDE="${PORT:-}"
 LEGACY_OPTIONS=()
@@ -79,7 +85,7 @@ EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "${1%%=*}" in
-        -h|--help|--engine-config|--report|--host|--port|--cuda-id|--dry-run) ;;
+        -h|--help|--engine-config|--checkpoint-path|--serialize-actions|--report|--host|--port|--cuda-id|--dry-run) ;;
         *) LEGACY_OPTIONS+=("$1") ;;
     esac
     case "$1" in
@@ -105,10 +111,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --checkpoint-path)
             CHECKPOINT_PATH="${2:?missing value for --checkpoint-path}"
+            CHECKPOINT_EXPLICIT=1
             shift 2
             ;;
         --checkpoint-path=*)
             CHECKPOINT_PATH="${1#*=}"
+            CHECKPOINT_EXPLICIT=1
             shift
             ;;
         --train-config-path)
@@ -259,13 +267,26 @@ launch() {
 
 export CUDA_VISIBLE_DEVICES="${CUDA_ID}"
 
+# Discovery is stdlib-only: no model imports, asset hashing or GPU allocation.
+if [[ -z "${ENGINE_CONFIG}" && -n "${CHECKPOINT_PATH}" ]]; then
+    if [[ -d "${CHECKPOINT_PATH}" || -f "${CHECKPOINT_PATH}" ]]; then
+        ENGINE_CONFIG=$("${PYTHON_BIN}" -m scripts.resolve_serving_config --checkpoint-path "${CHECKPOINT_PATH}")
+    fi
+    if [[ -n "${ENGINE_CONFIG}" ]]; then
+        ENGINE_CHECKPOINT="${CHECKPOINT_PATH}"
+    fi
+elif [[ "${CHECKPOINT_EXPLICIT}" == "1" ]]; then
+    ENGINE_CHECKPOINT="${CHECKPOINT_PATH}"
+fi
+
 if [[ -n "${ENGINE_CONFIG}" ]]; then
     if (( ${#LEGACY_OPTIONS[@]} )); then
-        printf 'error: --engine-config cannot be combined with legacy options: %s\n' "${LEGACY_OPTIONS[*]}" >&2
+        printf 'error: engine mode cannot be combined with legacy options: %s\n' "${LEGACY_OPTIONS[*]}" >&2
         echo 'Put model, calibration and output settings in the engine config.' >&2
         exit 2
     fi
     CMD=("${PYTHON_BIN}" -m scripts.cerebellum_inference serve --config "${ENGINE_CONFIG}")
+    [[ -z "${ENGINE_CHECKPOINT}" ]] || CMD+=(--checkpoint-path "${ENGINE_CHECKPOINT}")
     [[ -z "${ENGINE_REPORT}" ]] || CMD+=(--report "${ENGINE_REPORT}")
     [[ -z "${HOST_OVERRIDE}" ]] || CMD+=(--host "${HOST_OVERRIDE}")
     [[ -z "${PORT_OVERRIDE}" ]] || CMD+=(--port "${PORT_OVERRIDE}")
@@ -273,7 +294,7 @@ if [[ -n "${ENGINE_CONFIG}" ]]; then
 fi
 
 if [[ -n "${ENGINE_REPORT}" ]]; then
-    echo 'error: --report requires --engine-config.' >&2
+    echo 'error: --report requires a checkpoint deployment/engine.json or --engine-config.' >&2
     exit 2
 fi
 

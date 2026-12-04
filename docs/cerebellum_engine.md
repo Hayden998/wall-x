@@ -8,8 +8,10 @@ remains available for existing deployments.
 
 ## One configuration for checking and serving
 
-Copy `inference_configs/tr063_55k_desktop.example.json` to a deployment directory.
-Set `checkpoint_dir` and `golden_path`. Relative paths resolve against the
+Copy `inference_configs/tr063_55k_desktop.example.json` to
+`<checkpoint>/deployment/engine.json`, and place the reviewed
+`golden_selfcheck.npz` beside it. The template uses `checkpoint_dir: ".."`
+and `golden_path: "golden_selfcheck.npz"`. Relative paths resolve against the
 configuration file, not the working directory. Quote the robot ID as a string.
 The supplied gripper offsets and robot ID belong to the previously validated
 10070 spoon replay; they are not calibration defaults for every robot.
@@ -18,7 +20,7 @@ The recommended serving launcher is the existing public shell script:
 
 ```bash
 bash scripts/run_serving.sh \
-  --engine-config /path/to/engine.json \
+  --checkpoint-path /path/to/checkpoint \
   --cuda-id 0 --host 0.0.0.0 --port 43810 \
   --report /tmp/wallx-startup-check.json
 ```
@@ -28,8 +30,16 @@ engine config's address is preserved. These deployment-only overrides do not
 change golden semantics. The config's device index is relative to
 `--cuda-id` / `CUDA_ID`. `PYTHON_BIN` selects the interpreter; `--dry-run`
 prints the command without loading the model. Legacy model flags cannot be
-mixed with `--engine-config`: the JSON/YAML owns model, calibration and output
-settings. The report's parent directory must exist.
+mixed with engine mode: the JSON/YAML owns model, calibration and output
+settings. `--serialize-actions` is accepted because serialization is already on.
+The report's parent directory must exist.
+
+The launcher detects `deployment/engine.json` automatically. Ordinary checkpoints
+without it use the legacy path; recognized dual-head checkpoints without it
+fail with instructions to supply a deployment config. `--engine-config` remains
+available as an explicit robot-specific override. If both paths are explicit,
+the config must target the selected checkpoint. Existing exported bundles use
+the same deployment layout and are discovered automatically.
 
 For configuration inspection, standalone checks or direct Python serving,
 run from the repository root in the inference environment:
@@ -43,7 +53,7 @@ python -m scripts.cerebellum_inference serve --config /path/to/engine.json --rep
 The server opens its socket only after the golden check passes. A missing golden,
 checkpoint/calibration hash mismatch, configuration mismatch, invalid output, or
 numerical drift fails startup. The default binding is loopback. Choose the
-deployment address explicitly and an available port; the example uses 43806.
+deployment address explicitly and an available port; the launcher example uses 43810.
 
 The typed `WallXEngineConfig` validates the supported mode, normalization identity,
 horizon, denoising steps, history limit, calibration, and client override policy.

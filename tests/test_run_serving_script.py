@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -131,11 +132,9 @@ class RunServingTests(unittest.TestCase):
 
     def test_engine_rejects_mixed_model_arguments_in_either_order(self):
         for extra in (
-            ["--checkpoint-path", "/other"],
             ["--train-config-path=/other.yml"],
             ["--action-horizon", "16"],
             ["--raw-actions"],
-            ["--serialize-actions"],
             ["--", "--model-config.norm-key", "other"],
         ):
             for before in (False, True):
@@ -191,7 +190,7 @@ class RunServingTests(unittest.TestCase):
         for args, error in [
             (
                 ["--report", "/tmp/report.json", "--checkpoint-path", "/old"],
-                "--report requires --engine-config",
+                "--report requires a checkpoint deployment/engine.json",
             ),
             ([], "--checkpoint-path is required"),
         ]:
@@ -224,6 +223,156 @@ class RunServingTests(unittest.TestCase):
         self.assertEqual(failure["error_type"], "FileNotFoundError")
         self.assertIn("missing.npz", failure["error"])
         self.assertNotIn("Hashing checkpoint", result.stdout)
+
+    def make_checkpoint(self, name="checkpoint", dual=True):
+        root = Path(self.tmp.name) / name
+        root.mkdir()
+        (root / "config.json").write_text(
+            json.dumps({"vla_config": {"cerebellum": {"enabled": dual}}})
+        )
+        deployment = root / "deployment"
+        deployment.mkdir()
+        (deployment / "engine.json").write_text(
+            json.dumps(
+                {
+                    "checkpoint_dir": "..",
+                    "golden_path": "golden_selfcheck.npz",
+                    "norm_key": "x2_normal",
+                    "robot_id": "10070",
+                    "compile_mode": "cuda_graph",
+                }
+            )
+        )
+        return root
+
+    def test_checkpoint_auto_routes_directory_file_symlink_and_environment(self):
+        root = self.make_checkpoint()
+        weight = root / "model.safetensors"
+        weight.touch()
+        alias = Path(self.tmp.name) / "checkpoint link"
+        alias.symlink_to(root, target_is_directory=True)
+        for selected in (root, weight, alias):
+            result = self.invoke(
+                "--checkpoint-path",
+                str(selected),
+                "--serialize-actions",
+                "--dry-run",
+                env=dict(self.env, PYTHON_BIN=sys.executable),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("scripts.cerebellum_inference", result.stdout)
+            self.assertIn("deployment/engine.json", result.stdout)
+            self.assertNotIn("harrix.serving.launch_serving", result.stdout)
+        result = self.invoke(
+            "--dry-run",
+            env=dict(self.env, PYTHON_BIN=sys.executable, CHECKPOINT_PATH=str(root)),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("scripts.cerebellum_inference", result.stdout)
+
+    def test_missing_deployment_fails_closed_only_for_dualhead(self):
+        for dual in (False, True):
+            root = self.make_checkpoint(str(dual), dual=dual)
+            (root / "deployment/engine.json").unlink()
+            result = self.invoke(
+                "--checkpoint-path",
+                str(root),
+                "--dry-run",
+                env=dict(self.env, PYTHON_BIN=sys.executable),
+            )
+            if dual:
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Dual-head checkpoint requires", result.stderr)
+                self.assertNotIn("launch_serving", result.stdout)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("harrix.serving.launch_serving", result.stdout)
+
+    def test_auto_engine_preserves_missing_golden_gate(self):
+        root = self.make_checkpoint()
+        report = Path(self.tmp.name) / "auto-report.json"
+        result = self.invoke(
+            "--checkpoint-path",
+            str(root),
+            "--report",
+            str(report),
+            env=dict(self.env, PYTHON_BIN=sys.executable),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        failure = json.loads(report.read_text())
+        self.assertEqual(failure["error_type"], "FileNotFoundError")
+        self.assertIn("golden_selfcheck.npz", failure["error"])
+        self.assertNotIn("Hashing checkpoint", result.stdout)
+
+    def test_explicit_config_override_and_checkpoint_matching(self):
+        root = self.make_checkpoint()
+        override = Path(self.tmp.name) / "override.json"
+        override.write_text(
+            (root / "deployment/engine.json")
+            .read_text()
+            .replace('".."', json.dumps(str(root)))
+        )
+        result = self.payload(
+            self.invoke(
+                "--checkpoint-path",
+                str(root),
+                "--engine-config",
+                str(override),
+                "--serialize-actions",
+            )
+        )
+        self.assertIn(str(override), result["argv"])
+        self.assertIn("--checkpoint-path", result["argv"])
+        args = SimpleNamespace(
+            command="show-config",
+            config=str(override),
+            checkpoint_path=str(root),
+            host=None,
+            port=None,
+            report=None,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            run(args)
+        args.checkpoint_path = str(Path(self.tmp.name) / "different")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            run(args)
+
+    def test_relative_deployment_survives_copy_and_bad_config_never_falls_back(self):
+        root = self.make_checkpoint()
+        copied = Path(self.tmp.name) / "copied"
+        shutil.copytree(root, copied)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            run(
+                SimpleNamespace(
+                    command="show-config",
+                    config=str(copied / "deployment/engine.json"),
+                    checkpoint_path=str(copied),
+                    host=None,
+                    port=None,
+                    report=None,
+                )
+            )
+        config = json.loads(output.getvalue())
+        self.assertEqual(config["checkpoint_dir"], str(copied))
+        self.assertEqual(
+            config["golden_path"], str(copied / "deployment/golden_selfcheck.npz")
+        )
+        self.assertEqual(config["compile_mode"], "cuda_graph")
+        (copied / "deployment/engine.json").write_text("{invalid json")
+        report = Path(self.tmp.name) / "invalid-report.json"
+        result = self.invoke(
+            "--checkpoint-path",
+            str(copied),
+            "--report",
+            str(report),
+            env=dict(self.env, PYTHON_BIN=sys.executable),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            json.loads(report.read_text())["error_type"], "JSONDecodeError"
+        )
+        self.assertNotIn("harrix.serving.launch_serving", result.stdout)
 
     def test_python_address_overrides_preserve_model_and_asset_configuration(self):
         path = Path(self.tmp.name) / "engine.json"
