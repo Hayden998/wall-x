@@ -131,6 +131,16 @@ Add `--dry-run` to perform lightweight config discovery and print the command,
 without loading models, hashing assets or opening sockets. It is not a
 replacement for startup validation.
 
+Serving logs are enabled at INFO level by both launch paths. After a successful
+socket bind, the service-ready message prints the listening address and indicates
+that the server is waiting for clients. Connection and disconnection logs include
+a connection ID. Every received inference request logs its start, completion or
+failure, with a per-connection request ID and elapsed time. Completion is logged
+after sending the response; it does not imply that a robot executed the actions.
+Image, state, instruction and action payloads are not included in these lifecycle
+messages. Unified startup also reports asset validation, model loading and golden
+checking stages. Existing processes require a restart to pick up log changes.
+
 See [the engine guide](../docs/cerebellum_engine.md) and
 [the acceleration guide](../docs/inference_acceleration.md) for configuration,
 golden lifecycle and deployment requirements.

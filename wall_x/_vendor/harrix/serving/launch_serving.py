@@ -192,6 +192,7 @@ def main(args: Args) -> None:
     logging.basicConfig(
         level=log_level,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        force=True,
     )
 
     logger.info("Starting model server")

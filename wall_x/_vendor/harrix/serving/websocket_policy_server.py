@@ -132,7 +132,10 @@ class WebsocketPolicyServer:
             ) as server:
                 mode_str = "batched" if self.batching_enabled else "single"
                 logger.info(
-                    f"Server started on {self._host}:{self._port} (mode={mode_str})"
+                    "Service ready: ws://%s:%s (mode=%s). Waiting for client connections.",
+                    self._host,
+                    server.sockets[0].getsockname()[1],
+                    mode_str,
                 )
                 await server.serve_forever()
         finally:
@@ -142,13 +145,14 @@ class WebsocketPolicyServer:
     async def _handler(self, websocket: _server.ServerConnection):
         connection_id = uuid.uuid4().hex[:12]
         logger.info(
-            "Worker connection opened connection_id=%s client=%s",
+            "Client connected connection_id=%s client=%s",
             connection_id,
             websocket.remote_address,
         )
         self._active_connections += 1
         self._active_connection_ids.add(connection_id)
         self._total_connections += 1
+        request_index = 0
 
         try:
             if msgpack is None:
@@ -170,16 +174,10 @@ class WebsocketPolicyServer:
             await websocket.send(msgpack.packb(meta))
 
             prev_total_time = None
-            request_index = 0
             while True:
                 try:
                     packed_obs = await websocket.recv()
                 except websockets.ConnectionClosed:
-                    logger.info(
-                        "Worker connection closed connection_id=%s client=%s",
-                        connection_id,
-                        websocket.remote_address,
-                    )
                     break
 
                 request_index += 1
@@ -187,6 +185,12 @@ class WebsocketPolicyServer:
                 self._total_requests += 1
                 self._last_request_started_at = time.time()
                 start_time = time.monotonic()
+                logger.info(
+                    "Inference request started connection_id=%s request_id=%s mode=%s",
+                    connection_id,
+                    request_index,
+                    "batched" if self.batching_enabled else "single",
+                )
                 try:
                     infer_time = time.monotonic()
 
@@ -232,21 +236,32 @@ class WebsocketPolicyServer:
                     total_time = time.monotonic() - start_time
                     self._record_request_latency(total_time * 1000)
                     prev_total_time = total_time
+                    logger.info(
+                        "Inference request completed connection_id=%s request_id=%s "
+                        "infer_ms=%.2f total_ms=%.2f",
+                        connection_id,
+                        request_index,
+                        infer_time * 1000,
+                        total_time * 1000,
+                    )
 
                 except websockets.ConnectionClosed:
-                    logger.info(
-                        "Worker connection closed connection_id=%s client=%s",
+                    logger.warning(
+                        "Inference request interrupted connection_id=%s request_id=%s "
+                        "elapsed_ms=%.2f: client disconnected before response completed",
                         connection_id,
-                        websocket.remote_address,
+                        request_index,
+                        (time.monotonic() - start_time) * 1000,
                     )
                     break
                 except Exception as e:
                     self._record_error(e)
                     logger.error(
-                        "Error handling request connection_id=%s "
-                        "request_index=%s: %s",
+                        "Inference request failed connection_id=%s "
+                        "request_id=%s elapsed_ms=%.2f: %s",
                         connection_id,
                         request_index,
+                        (time.monotonic() - start_time) * 1000,
                         e,
                         exc_info=True,
                     )
@@ -260,6 +275,14 @@ class WebsocketPolicyServer:
         finally:
             self._active_connections = max(0, self._active_connections - 1)
             self._active_connection_ids.discard(connection_id)
+            logger.info(
+                "Client disconnected connection_id=%s client=%s "
+                "requests=%s close_code=%s",
+                connection_id,
+                websocket.remote_address,
+                request_index,
+                websocket.close_code,
+            )
 
     def _record_request_latency(self, latency_ms: float) -> None:
         self._last_request_latency_ms = latency_ms

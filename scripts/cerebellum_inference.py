@@ -2,10 +2,14 @@
 
 import argparse
 import json
+import logging
+import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from wall_x.inference.cerebellum.config import WallXEngineConfig
+
+logger = logging.getLogger("wall_x.serving.startup")
 
 
 def main():
@@ -21,6 +25,12 @@ def main():
     parser.add_argument("--host", help="Override the engine bind address")
     parser.add_argument("--port", type=int, help="Override the engine bind port")
     args = parser.parse_args()
+    if args.command != "show-config":
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            force=True,
+        )
     try:
         run(args)
     except Exception as exc:
@@ -40,6 +50,7 @@ def main():
 
 
 def run(args):
+    started_at = time.monotonic()
     config = WallXEngineConfig.from_file(args.config)
     if getattr(args, "checkpoint_path", None) is not None:
         from scripts.resolve_serving_config import checkpoint_root
@@ -75,7 +86,10 @@ def run(args):
         raise FileExistsError(config.golden_path)
     if args.command != "record-golden" and not Path(config.golden_path).is_file():
         raise FileNotFoundError(config.golden_path)
-    print("Hashing checkpoint and calibration assets...", flush=True)
+    logger.info(
+        "Startup: verifying checkpoint and calibration assets: %s",
+        config.checkpoint_dir,
+    )
     assets = asset_fingerprint(config)
     baseline = (
         None
@@ -84,7 +98,13 @@ def run(args):
     )
     from wall_x.inference.cerebellum.engine import WallXEngine
 
+    logger.info("Startup: assets validated; loading model on %s...", config.device)
     engine = WallXEngine(config)
+    logger.info(
+        "Startup: model loaded; %s (acceleration=%s)...",
+        "recording golden baseline" if baseline is None else "running golden selfcheck",
+        config.compile_mode,
+    )
     report = (
         record_baseline(engine, config.golden_path, assets)
         if baseline is None
@@ -94,7 +114,13 @@ def run(args):
         Path(args.report).write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2), flush=True)
     if report["status"] == "failed":
+        logger.error("Startup selfcheck failed; service will not accept connections")
         raise SystemExit(1)
+    logger.info(
+        "Startup check completed: status=%s elapsed_s=%.2f",
+        report["status"],
+        time.monotonic() - started_at,
+    )
     if args.command == "serve":
         from wall_x._vendor.harrix.serving.websocket_policy_server import (
             WebsocketPolicyServer,
